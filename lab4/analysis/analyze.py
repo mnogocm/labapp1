@@ -1,5 +1,6 @@
-"""Сравнение котировок ЦБ для двух групп номиналов."""
+"""Сравнить просмотры в будни и выходные внутри одной и той же недели."""
 
+from math import comb
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -10,59 +11,55 @@ HERE = Path(__file__).resolve().parent
 
 
 def prepare(path):
-    frame = pd.read_csv(path, parse_dates=["date"])
-    for col in ("nominal", "value"):
-        frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    frame = frame.dropna().drop_duplicates()
-    frame = frame.query("nominal > 0 and value > 0 and code != 'XDR'").copy()
-    if frame.code.duplicated().any() or frame.date.nunique() != 1:
-        raise ValueError("Нужна одна дата и одна строка на валюту.")
-    frame["unit"] = frame.value / frame.nominal
+    frame = pd.read_csv(path, dtype={"date_utc": str}).drop_duplicates()
+    frame["date"] = pd.to_datetime(frame["date_utc"], format="%Y%m%d")
+    frame["views"] = pd.to_numeric(frame["views"], errors="raise")
+    frame = frame.sort_values("date").set_index("date")
+    expected = pd.date_range("2026-09-21", "2026-12-13")
+    if (not frame.index.equals(expected) or frame.views.isna().any()
+            or (frame.views < 0).any()):
+        raise ValueError("Ожидается по одному числу просмотров на каждый день.")
+    frame["weekend"] = frame.index.dayofweek >= 5
+    frame["week"] = frame.index.to_period("W-SUN").start_time
     return frame
 
 
 def study(frame):
-    # Сравниваем именно опубликованные суммы за номинал.
-    single = frame.nominal.eq(1)
-    values = frame.value.to_numpy()
-    n = int(single.sum())
-    observed = frame.loc[single, "value"].mean() - frame.loc[~single, "value"].mean()
-    rng = np.random.default_rng(42)
-    extreme = 0
-    for _ in range(10000):
-        mixed = rng.permutation(values)
-        diff = mixed[:n].mean() - mixed[n:].mean()
-        extreme += abs(diff) >= abs(observed) - 1e-12
-    return observed, (extreme + 1) / 10001
+    pairs = frame.groupby(["week", "weekend"]).views.mean().unstack()
+    pairs.columns = ["Будни", "Выходные"]
+    pairs["Разность"] = pairs["Будни"] - pairs["Выходные"]
+    signs = np.sign(pairs["Разность"].to_numpy())
+    positive, negative = int((signs > 0).sum()), int((signs < 0).sum())
+    n = positive + negative
+    # Двусторонний точный критерий знаков. Нулевые разности исключаются.
+    tail = sum(comb(n, k) for k in range(min(positive, negative) + 1))
+    p = min(1.0, 2 * tail / 2**n)
+    return pairs, positive, negative, p
 
 
-def plot(frame):
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
-    counts = frame.groupby("nominal").size()
-    labels = [str(x) if x < 1000000 else "1 млн" for x in counts.index]
-    bars = axes[0].bar(labels, counts, color="#266787")
-    axes[0].bar_label(bars)
-    axes[0].set(title="Число валют по номиналу", xlabel="Единиц валюты",
-                ylabel="Валют", ylim=(0, counts.max() + 4))
-    rng = np.random.default_rng(7)
-    for i, mask in enumerate([frame.nominal.eq(1), frame.nominal.gt(1)]):
-        group = frame.loc[mask, "value"]
-        axes[1].scatter(i + rng.uniform(-0.15, 0.15, len(group)), group,
-                        color="#266787", alpha=0.72)
-        axes[1].hlines(group.mean(), i - .23, i + .23, color="#bd501e", lw=3,
-                       label="Среднее" if i == 0 else None)
-    axes[1].set_xticks([0, 1], ["1 единица", "Более 1 единицы"])
-    axes[1].set(title="Котировка за номинал", ylabel="Рубли", xlim=(-.5, 1.5))
-    axes[1].legend(frameon=False)
+def plot(frame, pairs):
+    fig, axes = plt.subplots(2, 1, figsize=(9.4, 5.3), layout="constrained")
+    axes[0].plot(frame.index, frame.views, color="#457694", lw=1.4)
+    weekend = frame[frame.weekend]
+    axes[0].scatter(weekend.index, weekend.views, color="#b6532d", s=17,
+                    label="Выходные")
+    axes[0].legend(frameon=False)
+    axes[0].set(title="Просмотры страницы Note-taking", ylabel="Просмотры в день")
+    colors = np.where(pairs["Разность"] >= 0, "#457694", "#b6532d")
+    axes[1].bar(pairs.index, pairs["Разность"], width=4, color=colors)
+    axes[1].axhline(0, color="#353c43", lw=1)
+    axes[1].set(title="Разность средних по неделям", ylabel="Будни − выходные",
+                xlabel="Дата начала недели, UTC")
     for ax in axes:
-        ax.spines[["top", "right"]].set_visible(False)
         ax.grid(axis="y", alpha=.2)
+        ax.spines[["top", "right"]].set_visible(False)
     return fig
 
 
 if __name__ == "__main__":
-    data = prepare(HERE / "cbr_2026-12-10.csv")
-    print(data.groupby(data.nominal.eq(1)).value.agg(["size", "mean", "median"]))
-    delta, p = study(data)
-    print(f"Разность средних: {delta:.4f} руб. Двустороннее p = {p:.4f}")
-    plot(data).savefig(HERE / "chart.png", dpi=180)
+    frame = prepare(HERE / "pageviews.csv")
+    pairs, positive, negative, p = study(frame)
+    print(f"Дней: {len(frame)}. Недель: {len(pairs)}.")
+    print(frame.groupby("weekend").views.agg(["size", "mean"]))
+    print(f"Будни выше: {positive}. Выходные выше: {negative}. p = {p:.6f}.")
+    plot(frame, pairs).savefig(HERE / "pageviews.png", dpi=170)

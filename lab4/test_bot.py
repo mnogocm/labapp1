@@ -1,98 +1,102 @@
-"""Проверки на данных дневной таблицы ЦБ без сети и токена."""
+"""Проверки заметок, изоляции и сценариев Telegram."""
 
-import csv
 import tempfile
 import unittest
-from datetime import date
-from decimal import Decimal
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from bot import answer
-from main import open_db, poll
-from rates import RateError, parse_rates, today_rates
-
-DAY = date(2026, 12, 10)
+from bot import KEYBOARD, answer
+from main import poll
+from storage import connect
 
 
-def fixture():
-    # Из чисел таблицы собираем минимальный XML для проверки парсера.
-    path = Path(__file__).parent / "analysis" / "cbr_2026-12-10.csv"
-    with path.open(encoding="utf-8") as file:
-        items = [
-            f"<Valute><CharCode>{code}</CharCode><Nominal>{nominal}</Nominal>"
-            f"<Value>{value.replace('.', ',')}</Value></Valute>"
-            for _, code, nominal, value in list(csv.reader(file))[1:]
-        ]
-    return ('<ValCurs Date="10.12.2026">' + "".join(items) + "</ValCurs>").encode()
-
-
-class BotTest(unittest.TestCase):
+class NotesTest(unittest.TestCase):
     def setUp(self):
-        self.db = open_db(":memory:")
+        self.db = connect(":memory:")
         self.addCleanup(self.db.close)
-        self.xml = fixture()
-        self.rates = parse_rates(self.xml, DAY)
 
-    def send(self, message, user=1):
-        return answer(message, user, self.db, lambda: self.rates)
+    def send(self, command, user=1):
+        return answer(command, user, self.db)
 
-    def test_nominal(self):
-        self.assertEqual(self.rates[1]["JPY"], Decimal("0.514517"))
-        self.assertIn("0,0000415182", self.send("IRR"))
+    def test_create_read_edit_delete(self):
+        self.assertIn("№1 сохранена", self.send("/add Лекция | Тезисы"))
+        self.assertEqual(self.send("/show 1"), "№1 — Лекция\n\nТезисы")
+        self.assertIn("обновлена", self.send("/edit 1 План | Сдать работу"))
+        self.assertIn("План", self.send("Список"))
+        self.assertIn("удалена", self.send("/del 1"))
+        self.assertIn("не найдена", self.send("/show 1"))
 
-    def test_input(self):
-        self.assertEqual(self.send("usd"), self.send("/rate USD"))
-        self.assertIn("82,7961", self.send("USD"))
-        self.assertIn("10.12.2026", self.send("EUR"))
+    def test_privacy(self):
+        self.send("/add Личное | Текст")
+        for cmd in ("/show 1", "/edit 1 Чужое | Нет", "/del 1"):
+            self.assertIn("не найдена", self.send(cmd, user=2))
+        self.assertIn("Совпадений нет", self.send("/find личное", user=2))
+        self.assertIn("Личное", self.send("/show 1"))
 
-    def test_list(self):
-        self.assertEqual(len(self.send("Все курсы").splitlines()), 55)
+    def test_search_case_insensitive(self):
+        self.send("/add Математика | ТЕМА: Предел")
+        self.assertIn("Математика", self.send("/find предел"))
+        self.assertIn("Математика", self.send("/find МАТЕМАТИКА"))
+        self.assertIn("Совпадений нет", self.send("/find %"))
 
-    def test_convert(self):
-        self.assertIn("8279,61 RUB", self.send("100 USD"))
-        self.assertIn("1,00 USD", self.send("82,7961 RUB USD"))
-        self.assertIn("51,45 RUB", self.send("100 JPY"))
-        self.assertIn("0,01 RUB", self.send("0.005 RUB RUB"))
-
-    def test_invalid_input(self):
-        self.assertIn("отсутствует", self.send("XYZ"))
-        self.assertIn("больше нуля", self.send("0 USD"))
-        self.assertIn("Введите", self.send("-10 EUR"))
-        self.assertIn("Введите", self.send("USD 10.12.2025"))
+    def test_pagination(self):
+        for i in range(10):
+            self.send(f"/add Запись {i} | Текст")
+        self.assertIn("Страница 1/2", self.send("/list"))
+        page2 = self.send("/list 2")
+        self.assertIn("№1 — Запись 0", page2)
+        self.assertNotIn("Запись 9", page2)
+        self.assertIn("Такой страницы нет", self.send("/list 3"))
 
     def test_persistence(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "test.sqlite3"
-            db = open_db(path)
-            answer("/fav CNY", 1, db, lambda: self.rates)
-            db.close()
-            db = open_db(path)
-            try:
-                self.assertIn("12,3507", answer("/rate", 1, db, lambda: self.rates))
-                self.assertIn("Сначала", answer("/rate", 2, db, lambda: self.rates))
-            finally:
-                db.close()
+            path = Path(folder) / "notes.sqlite3"
+            with closing(connect(path)) as db:
+                answer("/add А | Один", 1, db)
+                answer("/add Я | Два", 1, db)
+                answer("/sort title", 1, db)
+            with closing(connect(path)) as db:
+                response = answer("/list", 1, db)
+                self.assertLess(response.index("№1"), response.index("№2"))
+                self.assertIn("Список пуст", answer("/list", 2, db))
 
-    def test_bad_xml(self):
-        for data in (b"broken", self.xml.replace(b"2026", b"2027"),
-                     self.xml.replace(b"<Nominal>1<", b"<Nominal>0<")):
-            with self.assertRaises(RateError):
-                parse_rates(data, DAY)
+    def test_bad_input(self):
+        for text in ("/add | abc", "/add abc", "/edit 1", "Новая заметка"):
+            self.assertIn("Текст", self.send(text))
+        for text in ("/del -1", "/show nope", "/list 0"):
+            self.assertIn("номер", self.send(text))
+        self.assertIn("2500", self.send("/add А | " + "x" * 2501))
 
-    @patch("rates.urlopen", side_effect=TimeoutError)
-    def test_timeout(self, request):
-        self.assertIn("позже", answer("EUR", 1, self.db, today_rates))
+    @patch("wiki.query")
+    def test_wiki(self, query):
+        query.side_effect = [
+            {"search": [{"pageid": 123, "title": "Судоку"}]},
+            {"pages": [{"pageid": 123, "ns": 0, "title": "Судоку"}]},
+        ]
+        self.assertIn("/clip 123", self.send("/wiki Судоку"))
+        self.assertIn("сохранена", self.send("/clip 123"))
+        self.assertIn("ru.wikipedia.org/?curid=123", self.send("/show 1"))
 
+    @patch("wiki.urlopen", side_effect=TimeoutError)
+    def test_timeout(self, _):
+        self.assertIn("Попробуйте позже", self.send("/wiki Судоку"))
+        self.assertIn("сохранена", self.send("/add После сбоя | Ок"))
+
+    @patch("main.time.sleep")
     @patch("main.telegram")
-    def test_poll(self, api):
-        msg = {"chat": {"type": "private", "id": 3},
-               "from": {"id": 3}, "text": "/start"}
-        api.side_effect = [[{"update_id": 41, "message": msg}], {}, KeyboardInterrupt]
+    def test_poll_retries_delivery_without_duplicate(self, api, _):
+        message = {"chat": {"type": "private", "id": 5},
+                   "from": {"id": 5}, "text": "/add План | Готово"}
+        api.side_effect = [[{"update_id": 41, "message": message}],
+                           TimeoutError(), {}, KeyboardInterrupt()]
         with self.assertRaises(KeyboardInterrupt):
             poll("test", self.db)
-        self.assertEqual(api.call_args_list[1].kwargs["chat_id"], 3)
+        self.assertEqual(api.call_args_list[1], api.call_args_list[2])
+        self.assertEqual(api.call_args_list[2].kwargs["reply_markup"]["keyboard"],
+                         KEYBOARD)
         self.assertEqual(api.call_args.kwargs["offset"], 42)
+        self.assertEqual(self.send("/list", user=5).count(" — План"), 1)
 
 
 if __name__ == "__main__":
